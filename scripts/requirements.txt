@@ -1,11 +1,15 @@
-httpx>=0.27
-feedparser>=6.0
-selectolax>=0.3
-trafilatura>=1.12
-rapidfuzz>=3.9
-google-genai>=1.0
-psycopg[binary]>=3.2
-pydantic>=2.8
-python-dotenv>=1.0
-pytest>=8.2
-googlenewsdecoder>=0.1
+# 상한을 건다 (2026-10-04). 하한만 있으면 GitHub Actions가 실행할 때마다 최신 버전을 받아 온다.
+# selectolax 1.0.0이 기존 진입점(selectolax.parser)을 ImportError로 막아 뉴스 수집이 반나절 멈췄다.
+# 주(major) 버전, 0.x 부품은 부(minor) 버전이 바뀌는 것은 사람이 확인하고 올린다.
+httpx>=0.27,<0.29
+feedparser>=6.0,<7
+# 1.0부터 Modest 백엔드(HTMLParser) 제거 — 올리려면 list_page.py를 selectolax.lexbor로 옮긴 뒤에
+selectolax>=0.4,<0.5
+trafilatura>=1.12,<3
+rapidfuzz>=3.9,<4
+google-genai>=1.0,<3
+psycopg[binary]>=3.2,<4
+pydantic>=2.8,<3
+python-dotenv>=1.0,<2
+pytest>=8.2,<10
+googlenewsdecoder>=0.1,<0.3
