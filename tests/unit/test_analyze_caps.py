@@ -141,7 +141,7 @@ def test_app_settings_cap_still_loses_to_the_long_slot_budget():
 
 
 def test_app_settings_night_limit_still_clears_the_night_slots():
-    """운영 소프트리밋에서 야간 슬롯(22:50·05:10)이 막히지 않는다.
+    """운영 소프트리밋에서 야간 슬롯(04:10·05:10)이 막히지 않는다.
 
     실측 건당 2.7초·1.05콜/건, 2모델 병렬 → 예산 합계 600초면 모델당 약 117콜.
     """
@@ -404,7 +404,7 @@ def test_soft_limit_leaves_headroom_under_hard_limit():
 
 
 def test_night_limit_still_leaves_room_for_current_night_slots():
-    """야간 예약분이 지금의 야간 슬롯(22:50·05:10 = 600초)을 막지 않는다.
+    """야간 예약분이 지금의 야간 슬롯(04:10·05:10 = 600초)을 막지 않는다.
 
     실측 건당 2.7초·1.05콜/건, 2모델 병렬 → 모델당 약 117콜.
     """

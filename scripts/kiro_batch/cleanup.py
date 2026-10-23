@@ -558,6 +558,21 @@ def _set_usage_note(conn: psycopg.Connection, usage_id: str, note: str) -> None:
 VACUUM_TABLES = ("raw_items", "analyses")
 
 
+def _tolerant_console() -> None:
+    """Windows 콘솔(cp949)에서 '—' 같은 글자가 UnicodeEncodeError로 작업을 끊지 않게.
+
+    2026-10-23 실측: REINDEX 완료 메시지의 em dash 하나 때문에 VACUUM FULL 전에 죽었다.
+    인코딩은 그대로 두고 못 쓰는 글자만 '?'로 바꾼다.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="replace")
+            except (ValueError, OSError):  # 닫힌 스트림 등 — 출력은 부차적
+                pass
+
+
 def vacuum_full(db_url: str) -> int:
     """published_items 색인 REINDEX CONCURRENTLY + VACUUM (FULL, ANALYZE)
     raw_items·analyses — 전후 DB 크기를 출력한다.
@@ -565,6 +580,7 @@ def vacuum_full(db_url: str) -> int:
     Actions에서는 돌리지 않는다: 테이블을 통째로 잠그고(수집·분석 배치가
     기다리다 timeout) 수 분이 걸린다. 배치가 없는 시간에 사무실 PC에서 실행.
     """
+    _tolerant_console()
     if os.environ.get("GITHUB_ACTIONS"):
         print(
             "[cleanup] VACUUM FULL은 GitHub Actions에서 실행하지 않습니다 — "
