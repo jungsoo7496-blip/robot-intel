@@ -21,7 +21,7 @@
 - PASS 분석의 raw_response NULL                             (keep_raw_response=false —
   쓰기 경로가 설정을 안 지켜 하루 0.7 MiB씩 쌓이던 누수, 2026-09-17)
 - 파일 금고 (vault.py, 2026-09-17): 반달 기간(1~15일 / 16일~말일)의 마지막 날 +
-  vault_window_days(하한 14) 지난 기간을 Storage 'vault' 버킷에 내보내고 같은
+  vault_window_days(하한 7) 지난 기간을 Storage 'vault' 버킷에 내보내고 같은
   실행에서 재다운로드 검증 → (vault_prune_enabled 이고 Storage·Release 검증이
   모두 끝난 기간만) 부속을 DB에서 지움(cluster_members는 남김) → 자가점검
 

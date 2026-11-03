@@ -166,12 +166,12 @@ class TestPeriod:
         manifest["2026-07-a"]["verify_failures"] = 0
         assert "2026-07-a" in periods_due(candidates, manifest, date(2026, 9, 16), 14)
 
-    def test_window_floor_is_twice_merge_window(self, capsys):
-        assert MIN_WINDOW_DAYS == 2 * MERGE_WINDOW_DAYS == 14
+    def test_window_floor_is_merge_window(self, capsys):
+        assert MIN_WINDOW_DAYS == MERGE_WINDOW_DAYS == 7
         assert effective_window_days(30) == 30
         assert effective_window_days(14) == 14
-        assert effective_window_days(7) == 14
-        assert effective_window_days("3") == 14
+        assert effective_window_days(7) == 7
+        assert effective_window_days("3") == 7
         assert effective_window_days(None) == 14
         assert "하한" in capsys.readouterr().err
 
@@ -1219,7 +1219,7 @@ class TestSettingsAndPlan:
         )
         s.vault_window_days = 5
         vault.export_and_verify(object(), s)
-        assert seen["window"] == 14 and "하한" in capsys.readouterr().err  # C8
+        assert seen["window"] == 7 and "하한" in capsys.readouterr().err  # C8
 
 
 # ------------------------------------------------------------

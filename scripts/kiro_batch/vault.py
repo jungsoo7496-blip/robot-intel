@@ -97,10 +97,11 @@ MAX_PERIODS_PER_RUN = 3
 # prune 배치 크기 (설계 4c). 배치마다 커밋 — 중간에 죽어도 그때까지는 정합
 PRUNE_BATCH_ROWS = 200
 DEFAULT_PRUNE_MAX_PER_RUN = 3000
-# C8 — vault_window_days 하한·기본값. publish.MERGE_WINDOW_DAYS(7)의 2배: 2차 병합이
-# 이미 게시된 카드에 새 기사를 흡수하고 재분석을 큐에 넣는 창이 완전히 닫힌 뒤여야
-# '내보낸 뒤 재분석됨' 불일치가 생기지 않는다
-MIN_WINDOW_DAYS = 14
+# C8 — vault_window_days 하한·기본값. 하한은 publish.MERGE_WINDOW_DAYS(7) 그대로: 2차 병합이
+# 이미 게시된 카드에 새 기사를 흡수하고 재분석을 큐에 넣는 창이 닫힌 뒤여야
+# '내보낸 뒤 재분석됨' 불일치가 생기지 않는다. 원래는 2배(14)였으나 DB 용량 때문에
+# 운영자 결정(2026-11-03)으로 7로 낮췄다. 기본값은 여유 있게 14 그대로
+MIN_WINDOW_DAYS = 7
 DEFAULT_WINDOW_DAYS = 14
 # C9 — 검증 실패가 이 횟수에 이르면 그 기간은 운영자가 verify_failures를 0으로 되돌릴 때까지 쉰다
 VERIFY_STALL_LIMIT = 3
@@ -200,7 +201,7 @@ def periods_due(
 
 
 def effective_window_days(days: object) -> int:
-    """C8 — vault_window_days 하한 14. 그보다 작으면 14로 올리고 경고한다."""
+    """C8 — vault_window_days 하한 7. 그보다 작으면 7로 올리고 경고한다."""
     try:
         value = int(days)  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -208,7 +209,7 @@ def effective_window_days(days: object) -> int:
     if value < MIN_WINDOW_DAYS:
         print(
             f"[vault] vault_window_days={value}는 하한 {MIN_WINDOW_DAYS}일보다 작아 "
-            f"{MIN_WINDOW_DAYS}일로 올립니다 (병합 창 7일의 2배)",
+            f"{MIN_WINDOW_DAYS}일로 올립니다 (병합 창 7일)",
             file=sys.stderr,
         )
         return MIN_WINDOW_DAYS
