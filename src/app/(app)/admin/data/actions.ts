@@ -22,6 +22,7 @@ const RETENTION_RULES: Record<string, DaysRule | BoolRule> = {
   analysis_expire_days: { kind: "days", max: 365 },
   nonrep_body_retention_days: { kind: "days", max: 365 },
   unpublished_retention_days: { kind: "days", max: 365 },
+  article_row_retention_days: { kind: "days", max: 365 },
   keep_exclude_body: { kind: "bool" },
   keep_raw_response: { kind: "bool" },
 };
@@ -39,6 +40,8 @@ const RETENTION_DESCRIPTIONS: Record<string, string> = {
     "클러스터 대표가 아닌 구성원 본문(clean_text)을 며칠 뒤 비울지 — 2차 병합 창(7일)보다 짧으면 안 됨",
   unpublished_retention_days:
     "게시 안 된 클러스터(로봇 뉴스 아님·병합됨)의 AI 분석 결과와 대표 본문을 며칠 뒤 비울지 (0=안 함) — 제목·링크·수집 기록은 남김",
+  article_row_retention_days:
+    "카드가 없거나 클러스터에 안 속한 기사 행(제목·링크)을 며칠 뒤 지울지 (0=안 함) — 금고로 옮겨진 카드의 기사 행은 일수와 무관하게 지움",
   keep_exclude_body: "로컬 필터 EXCLUDE 판정 항목의 본문을 보존할지",
   keep_raw_response: "Gemini 응답 원문(analyses.raw_response)을 보존할지",
 };

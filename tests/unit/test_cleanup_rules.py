@@ -402,3 +402,122 @@ class TestNullUnpublishedBulk:
         assert s.unpublished_retention_days == 45
         monkeypatch.setenv("UNPUBLISHED_RETENTION_DAYS", "0")
         assert Settings.from_env().unpublished_retention_days == 0
+
+
+class _TombstoneCursor(_SqlCaptureCursor):
+    """묘비 조회에 정해진 canonical_url 집합을 돌려주는 가짜 커서."""
+
+    def __init__(self, sink, dead):
+        super().__init__(sink)
+        self.dead = dead
+
+    def fetchall(self):
+        return [{"canonical_url": u} for u in self.dead]
+
+
+class _TombstoneConn(_SqlCaptureConn):
+    def __init__(self, dead):
+        super().__init__()
+        self.dead = dead
+
+    def cursor(self):
+        return _TombstoneCursor(self.executed, self.dead)
+
+
+class TestDeleteArticleRows:
+    """기사 행 삭제 + 묘비 (2026-11-09) — 금고 카드 구성원은 즉시, 카드 없는·미소속은 N일 뒤."""
+
+    def test_zero_days_still_deletes_vaulted_rows_only(self):
+        conn = _SqlCaptureConn()
+        cleanup.delete_article_rows(conn, 0)
+        assert len(conn.executed) == 1
+        sql, params = conn.executed[0]
+        assert "p.vaulted_at IS NOT NULL" in sql
+        assert params == (list(cleanup.ACTIVE_JOB_STATUSES), cleanup.BATCH_ROWS)
+
+    def test_three_statements_in_order(self):
+        conn = _SqlCaptureConn()
+        cleanup.delete_article_rows(conn, 30)
+        assert len(conn.executed) == 3
+        vaulted, unpublished, orphan = conn.executed
+        assert "p.vaulted_at IS NOT NULL" in vaulted[0]
+        assert "NOT EXISTS (SELECT 1 FROM published_items p WHERE p.cluster_id = c.id)" in unpublished[0]
+        assert "c.created_at < now() - make_interval(days => %s)" in unpublished[0]
+        assert "ri2.created_at < now() - make_interval(days => %s)" in orphan[0]
+        assert "NOT EXISTS (SELECT 1 FROM cluster_members cm WHERE cm.raw_item_id = ri2.id)" in orphan[0]
+        # 보존 일수가 첫 매개변수, 배치 상한이 마지막 (_run_batched 규약)
+        for _, params in (unpublished, orphan):
+            assert params[0] == 30 and params[-1] == cleanup.BATCH_ROWS
+
+    def test_every_statement_writes_tombstones_and_counts_deleted(self):
+        conn = _SqlCaptureConn()
+        cleanup.delete_article_rows(conn, 30)
+        for sql, _ in conn.executed:
+            assert sql.lstrip().startswith("WITH del AS (")
+            assert "DELETE FROM raw_items ri" in sql
+            assert "INSERT INTO raw_item_tombstones (canonical_url, aggregator_guid)" in sql
+            assert "ON CONFLICT (canonical_url) DO NOTHING" in sql
+            assert sql.rstrip().endswith("SELECT 1 FROM del")
+
+    def test_common_guards(self):
+        conn = _SqlCaptureConn()
+        cleanup.delete_article_rows(conn, 30)
+        for sql, params in conn.executed:
+            assert "ri2.manual_submission_id IS NULL" in sql
+            # vault C5 — 미금고 카드의 대표 기사는 보호
+            assert "c2.representative_raw_item_id = ri2.id AND p2.vaulted_at IS NULL" in sql
+            assert "j.status = ANY(%s)" in sql
+            assert list(cleanup.ACTIVE_JOB_STATUSES) in params
+
+    def test_plan_runs_after_dead_rows_and_before_vault(self):
+        conn = _SqlCaptureConn()
+        labels = [label for label, _ in cleanup.build_plan(conn, Settings(), [])]
+        assert labels.index("기사 행 삭제") == labels.index("만료 행 삭제") + 1
+        assert labels.index("기사 행 삭제") < labels.index("금고 내보내기·검증")
+
+    def test_setting_default_env_and_app_settings(self, monkeypatch):
+        monkeypatch.delenv("ARTICLE_ROW_RETENTION_DAYS", raising=False)
+        assert Settings().article_row_retention_days == 30
+        s = Settings()
+        s.apply_app_settings({"article_row_retention_days": "45"})
+        assert s.article_row_retention_days == 45
+        monkeypatch.setenv("ARTICLE_ROW_RETENTION_DAYS", "0")
+        assert Settings.from_env().article_row_retention_days == 0
+
+
+class TestCollectSkipsTombstones:
+    """collect.bulk_insert_raw_items — 묘비에 있는 canonical_url은 INSERT 전에 뺀다."""
+
+    def test_drop_tombstoned_filters_dead_urls_with_one_query(self):
+        from kiro_batch.collect import drop_tombstoned
+
+        conn = _TombstoneConn(dead={"https://a.example/1"})
+        rows = [("s", "u1", "https://a.example/1"), ("s", "u2", "https://a.example/2")]
+        kept = drop_tombstoned(conn, rows, 2)
+        assert kept == [("s", "u2", "https://a.example/2")]
+        assert len(conn.executed) == 1
+        sql, params = conn.executed[0]
+        assert "FROM raw_item_tombstones WHERE canonical_url = ANY(%s)" in sql
+        assert params == (["https://a.example/1", "https://a.example/2"],)
+
+    def test_drop_tombstoned_empty_rows_skips_query(self):
+        conn = _TombstoneConn(dead=set())
+        assert drop_tombstoned_empty(conn) == []
+        assert conn.executed == []
+
+    def test_bulk_insert_returns_zero_when_everything_is_tombstoned(self):
+        from kiro_batch.collect import bulk_insert_raw_items
+
+        conn = _TombstoneConn(dead={"https://a.example/1"})
+        n = bulk_insert_raw_items(
+            conn, ["source_id", "url", "canonical_url"], [("s", "u1", "https://a.example/1")]
+        )
+        assert n == 0
+        # 묘비 조회 한 번뿐 — INSERT는 실행되지 않는다
+        assert len(conn.executed) == 1 and conn.commits == 0
+
+
+def drop_tombstoned_empty(conn):
+    from kiro_batch.collect import drop_tombstoned
+
+    return drop_tombstoned(conn, [], 0)

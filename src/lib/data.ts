@@ -232,8 +232,8 @@ export type RelatedSource = {
  * 관련 출처 목록 (FR-009).
  * raw_items는 RLS상 운영자 전용이므로 서버에서 service role로
  * 제목·URL·출처명만 제한적으로 조회해 넘긴다.
- * 금고로 옮겨진 카드(vaulted_at)는 구성원 raw_items 의 본문·제목 부속이 DB에서
- * 비워지므로(cluster_members 행 자체는 남긴다 — 계약 C4) 금고 레코드의
+ * 금고로 옮겨진 카드(vaulted_at)는 구성원 raw_items 행과 cluster_members 행이
+ * DB에서 지워지므로(cleanup.delete_article_rows, 2026-11-09) 금고 레코드의
  * related_sources 를 쓴다. 금고 읽기 실패는 getItemDetail 이 이미 알렸으므로
  * 여기서는 빈 목록을 돌려준다 (같은 요청 안에서는 재요청하지 않는다).
  */

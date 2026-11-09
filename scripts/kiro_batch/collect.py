@@ -41,6 +41,10 @@ def bulk_insert_raw_items(conn, columns: list[str], rows: list[tuple]) -> int:
 
     같은 배치 안의 중복 canonical_url은 미리 걸러낸다 (ON CONFLICT는 문장
     사이의 충돌만 처리하므로 문장 안 중복은 남겨두면 낭비다).
+
+    정리 배치가 지운 기사(raw_item_tombstones, 2026-11-09)는 ON CONFLICT에 안 걸리므로
+    여기서 한 번의 조회로 걸러낸다 — 금고로 옮긴 옛 기사가 검색 피드에 다시 나와도
+    새 기사로 들어가 재분석·중복 카드가 되지 않게.
     """
     if not rows:
         return 0
@@ -54,6 +58,10 @@ def bulk_insert_raw_items(conn, columns: list[str], rows: list[tuple]) -> int:
         seen.add(key)
         unique.append(row)
 
+    unique = drop_tombstoned(conn, unique, canonical_idx)
+    if not unique:
+        return 0
+
     placeholders = ", ".join(["(" + ", ".join(["%s"] * len(columns)) + ")"] * len(unique))
     sql = (
         f"INSERT INTO raw_items ({', '.join(columns)}) VALUES {placeholders} "
@@ -65,6 +73,19 @@ def bulk_insert_raw_items(conn, columns: list[str], rows: list[tuple]) -> int:
         inserted = len(cur.fetchall())
     conn.commit()
     return inserted
+
+
+def drop_tombstoned(conn, rows: list[tuple], canonical_idx: int) -> list[tuple]:
+    """정리 배치가 지운 기사(묘비에 canonical_url이 있는 것)를 뺀다 — 조회 1회."""
+    if not rows:
+        return rows
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT canonical_url FROM raw_item_tombstones WHERE canonical_url = ANY(%s)",
+            ([row[canonical_idx] for row in rows],),
+        )
+        dead = {r["canonical_url"] for r in cur.fetchall()}
+    return [row for row in rows if row[canonical_idx] not in dead]
 
 
 def _parse_feed_datetime(entry) -> datetime | None:
@@ -126,9 +147,12 @@ def collect_rss_source(
         guids = [g for g in guids if g]
         if guids:
             with conn.cursor() as cur:
+                # 정리 배치가 지운 기사의 guid도 묘비에 있다 — 다시 디코딩하지 않는다
                 cur.execute(
-                    "SELECT aggregator_guid FROM raw_items WHERE aggregator_guid = ANY(%s)",
-                    (guids,),
+                    "SELECT aggregator_guid FROM raw_items WHERE aggregator_guid = ANY(%s) "
+                    "UNION SELECT aggregator_guid FROM raw_item_tombstones "
+                    "WHERE aggregator_guid = ANY(%s)",
+                    (guids, guids),
                 )
                 known_guids = {r["aggregator_guid"] for r in cur.fetchall()}
 

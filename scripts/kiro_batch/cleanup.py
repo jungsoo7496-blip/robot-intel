@@ -17,13 +17,17 @@
   2026-09-22 — 금고는 게시 기사만 담으므로 여기서 비운다; 행·제목·링크·구성원은 남김)
 - 분석 대기 job 만료 → CANCELLED                            (analysis_expire_days)
 - EXPIRED·EXCLUDE·FAILED raw_items 행 삭제                  (90일 경과 + 클러스터 미소속)
+- 기사 행 삭제 + 묘비(raw_item_tombstones) 기록              (article_row_retention_days,
+  2026-11-09 — 금고 카드의 구성원 기사 행은 즉시, 카드 없는 클러스터·미소속 기사 행은
+  N일 뒤. 제목·링크가 든 행 자체를 지운다; 금고 카드의 관련 기사 목록은 금고 파일에 있다)
 - 오래된 source_runs·gemini_calls 정리                       (기존)
 - PASS 분석의 raw_response NULL                             (keep_raw_response=false —
   쓰기 경로가 설정을 안 지켜 하루 0.7 MiB씩 쌓이던 누수, 2026-09-17)
 - 파일 금고 (vault.py, 2026-09-17): 반달 기간(1~15일 / 16일~말일)의 마지막 날 +
   vault_window_days(하한 7) 지난 기간을 Storage 'vault' 버킷에 내보내고 같은
   실행에서 재다운로드 검증 → (vault_prune_enabled 이고 Storage·Release 검증이
-  모두 끝난 기간만) 부속을 DB에서 지움(cluster_members는 남김) → 자가점검
+  모두 끝난 기간만) 부속을 DB에서 지움 → 자가점검. 구성원 기사 행은 그다음
+  날부터 위 '기사 행 삭제'가 지운다 (cluster_members는 FK CASCADE로 같이 사라진다)
 
 일회성 작업 (env CLEANUP_TASKS 쉼표 목록 — 운영 화면 버튼이 workflow_dispatch
 input으로 넘긴다):
@@ -423,6 +427,112 @@ def delete_dead_rows(conn: psycopg.Connection, retention_days: int) -> int:
     )
 
 
+# 기사 행을 지우면서 묘비를 남기는 공통 꼴 — 안쪽 SELECT가 대상 id를 고른다 (마지막 %s = LIMIT).
+# RETURNING으로 확정된 행만 묘비에 적고, 바깥 SELECT의 행 수(= 지운 행 수)를 _run_batched가 센다.
+# cluster_members는 FK ON DELETE CASCADE, content_clusters.representative_raw_item_id는 SET NULL.
+_DELETE_ARTICLE_ROWS_SQL = """
+WITH del AS (
+  DELETE FROM raw_items ri
+  WHERE ri.id IN ({select})
+  RETURNING ri.canonical_url, ri.aggregator_guid
+),
+ins AS (
+  INSERT INTO raw_item_tombstones (canonical_url, aggregator_guid)
+  SELECT canonical_url, aggregator_guid FROM del
+  WHERE canonical_url IS NOT NULL
+  ON CONFLICT (canonical_url) DO NOTHING
+)
+SELECT 1 FROM del
+"""
+
+# 공통 제외 — 수동 등록, 미금고 카드의 대표 기사(C5), 그 기사가 속한 클러스터의 살아 있는 job
+_ARTICLE_ROW_GUARDS_SQL = """
+    AND ri2.manual_submission_id IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM content_clusters c2
+      JOIN published_items p2 ON p2.cluster_id = c2.id
+      WHERE c2.representative_raw_item_id = ri2.id AND p2.vaulted_at IS NULL
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM cluster_members cm3
+      JOIN analysis_jobs j ON j.cluster_id = cm3.cluster_id
+      WHERE cm3.raw_item_id = ri2.id AND j.status = ANY(%s)
+    )
+"""
+
+# ① 금고로 옮겨진 카드의 구성원 — 일수와 무관
+_ARTICLE_ROWS_VAULTED_SQL = """
+  SELECT ri2.id FROM raw_items ri2
+  JOIN cluster_members cm ON cm.raw_item_id = ri2.id
+  JOIN published_items p ON p.cluster_id = cm.cluster_id
+  WHERE p.vaulted_at IS NOT NULL
+""" + _ARTICLE_ROW_GUARDS_SQL + """
+  LIMIT %s
+"""
+
+# ② 카드 없는 클러스터(로봇 뉴스 아님·병합됨)의 구성원 — 클러스터 생성 N일 초과
+_ARTICLE_ROWS_UNPUBLISHED_SQL = """
+  SELECT ri2.id FROM raw_items ri2
+  JOIN cluster_members cm ON cm.raw_item_id = ri2.id
+  JOIN content_clusters c ON c.id = cm.cluster_id
+  WHERE c.created_at < now() - make_interval(days => %s)
+    AND NOT EXISTS (SELECT 1 FROM published_items p WHERE p.cluster_id = c.id)
+""" + _ARTICLE_ROW_GUARDS_SQL + """
+  LIMIT %s
+"""
+
+# ③ 어느 클러스터에도 안 속한 기사(EXCLUDE·처리 안 된 적체) — 수집 N일 초과
+_ARTICLE_ROWS_ORPHAN_SQL = """
+  SELECT ri2.id FROM raw_items ri2
+  WHERE ri2.created_at < now() - make_interval(days => %s)
+    AND NOT EXISTS (SELECT 1 FROM cluster_members cm WHERE cm.raw_item_id = ri2.id)
+    AND NOT EXISTS (SELECT 1 FROM content_clusters c WHERE c.representative_raw_item_id = ri2.id)
+""" + _ARTICLE_ROW_GUARDS_SQL + """
+  LIMIT %s
+"""
+
+
+def delete_article_rows(conn: psycopg.Connection, retention_days: int) -> int:
+    """기사 행(raw_items) 삭제 + 묘비 기록 (2026-11-09, 운영자 결정 "기사 행도 금고로").
+
+    배경: 금고는 본문·분석만 빼고 기사 행(제목·링크·수집 기록)과 구성원 목록은 남겼다
+    (C4 — 재수집 방지). 그래서 기사 행 9.7만 건 ≈ 100 MB가 영구히 쌓여 전체 증가분의
+    절반이 됐다. 사이트는 금고 카드의 관련 기사 목록을 금고 파일(related_sources)에서
+    읽으므로 기사 행이 없어도 보이는 것은 같다. 재수집·재분석은 묘비(raw_item_tombstones
+    — 정규화 URL·애그리게이터 guid)가 막는다: collect.bulk_insert_raw_items가 건너뛴다.
+
+    대상 (각각 2,000행 배치, 배치마다 커밋):
+    ① 금고로 옮겨진 카드(vaulted_at)의 구성원 — 일수와 무관
+    ② 카드 없는 클러스터의 구성원 — 클러스터 생성 N일 초과
+    ③ 어느 클러스터에도 안 속한 기사 — 수집 N일 초과 (EXCLUDE, 처리 안 된 적체 포함)
+    공통 제외: 수동 등록, 미금고 카드의 대표 기사(vault C5), 살아 있는 분석 job.
+    cluster_members는 FK CASCADE로 함께 사라지고 클러스터 행·카드 행은 남는다.
+    0이면 ②③은 쉬고 ①만 한다 — 금고 카드의 기사 행은 어디서도 안 읽히기 때문.
+    """
+    active = list(ACTIVE_JOB_STATUSES)
+    total = _run_batched(
+        conn,
+        _DELETE_ARTICLE_ROWS_SQL.format(select=_ARTICLE_ROWS_VAULTED_SQL),
+        (active,),
+        "기사 행(금고)",
+    )
+    if retention_days <= 0:
+        return total
+    total += _run_batched(
+        conn,
+        _DELETE_ARTICLE_ROWS_SQL.format(select=_ARTICLE_ROWS_UNPUBLISHED_SQL),
+        (retention_days, active),
+        "기사 행(미게시)",
+    )
+    total += _run_batched(
+        conn,
+        _DELETE_ARTICLE_ROWS_SQL.format(select=_ARTICLE_ROWS_ORPHAN_SQL),
+        (retention_days, active),
+        "기사 행(미소속)",
+    )
+    return total
+
+
 def null_raw_response(conn: psycopg.Connection) -> int:
     """[일회성] PASS 분석의 raw_response NULL — WARN·FAIL은 추적용으로 남긴다."""
     return _run_batched(
@@ -512,6 +622,11 @@ def build_plan(
             lambda: cancel_stale_jobs(conn, settings.analysis_expire_days),
         ),
         ("만료 행 삭제", lambda: delete_dead_rows(conn, DEAD_ROW_RETENTION_DAYS)),
+        # 기사 행 자체 — 금고 카드 구성원은 즉시, 카드 없는·미소속 기사는 N일 뒤 (묘비 기록)
+        (
+            "기사 행 삭제",
+            lambda: delete_article_rows(conn, settings.article_row_retention_days),
+        ),
         ("source_runs", lambda: delete_old_source_runs(conn)),
         ("gemini_calls", lambda: delete_old_gemini_calls(conn)),
         # 누수 차단: keep_raw_response=false인데 쓰기 경로가 안 지킨 PASS 응답 원문
@@ -690,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
         f"분석 만료 {settings.analysis_expire_days}일, "
         f"비대표 본문 {nonrep_retention_days(settings.nonrep_body_retention_days)}일, "
         f"미게시 부속 {settings.unpublished_retention_days}일, "
+        f"기사 행 {settings.article_row_retention_days}일, "
         f"EXCLUDE 본문 보존 {settings.keep_exclude_body}, "
         f"raw_response 보존 {settings.keep_raw_response}, "
         f"금고 창 {vault.effective_window_days(settings.vault_window_days)}일, "

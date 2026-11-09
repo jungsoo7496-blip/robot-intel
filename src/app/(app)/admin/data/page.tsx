@@ -81,6 +81,15 @@ const RETENTION_FIELDS: RetentionField[] = [
     kind: "days",
   },
   {
+    key: "article_row_retention_days",
+    label: "기사 행 보존",
+    help:
+      "카드가 없거나 어느 사건에도 묶이지 않은 기사의 행(제목·링크·수집 기록)을 며칠 뒤 지울지. " +
+      "금고로 옮겨진 카드의 기사 행은 이 값과 무관하게 지웁니다 — 관련 기사 목록은 금고 파일에서 읽습니다. " +
+      "지운 기사의 주소는 따로 남겨 다시 수집되지 않게 합니다. 0이면 금고 카드의 기사 행만 지웁니다.",
+    kind: "days",
+  },
+  {
     key: "raw_text_retention_days",
     label: "raw_text 보존",
     help:

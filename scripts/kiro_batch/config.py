@@ -132,6 +132,10 @@ class Settings:
     # 게시 카드가 없는 클러스터(로봇 뉴스 아님·병합됨)의 analyses 행과 대표 본문을
     # 며칠 뒤 비울지 — 금고는 게시된 기사만 내보내므로 여기서 따로 비운다. 0=안 함
     unpublished_retention_days: int = 30
+    # 카드가 없거나 클러스터에 안 속한 기사 행(제목·링크)을 며칠 뒤 지울지 (2026-11-09,
+    # cleanup.delete_article_rows). 금고로 옮겨진 카드의 기사 행은 이 값과 무관하게 지운다.
+    # 지운 URL은 raw_item_tombstones에 남아 재수집을 막는다. 0=카드 없는·미소속 기사는 안 지움
+    article_row_retention_days: int = 30
     # 로컬 필터 EXCLUDE 판정 항목의 본문을 저장·보존할지 (읽는 코드 없음)
     keep_exclude_body: bool = False
     # Gemini 응답 원문(analyses.raw_response)을 저장할지 — PASS가 아닌
@@ -197,6 +201,7 @@ class Settings:
             "analysis_expire_days": "ANALYSIS_EXPIRE_DAYS",
             "nonrep_body_retention_days": "NONREP_BODY_RETENTION_DAYS",
             "unpublished_retention_days": "UNPUBLISHED_RETENTION_DAYS",
+            "article_row_retention_days": "ARTICLE_ROW_RETENTION_DAYS",
             "keep_exclude_body": "KEEP_EXCLUDE_BODY",
             "keep_raw_response": "KEEP_RAW_RESPONSE",
             "vault_window_days": "VAULT_WINDOW_DAYS",
@@ -240,6 +245,7 @@ class Settings:
             "analysis_expire_days": "analysis_expire_days",
             "nonrep_body_retention_days": "nonrep_body_retention_days",
             "unpublished_retention_days": "unpublished_retention_days",
+            "article_row_retention_days": "article_row_retention_days",
             "keep_exclude_body": "keep_exclude_body",
             "keep_raw_response": "keep_raw_response",
             "vault_window_days": "vault_window_days",
