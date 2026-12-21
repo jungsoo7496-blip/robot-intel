@@ -124,10 +124,12 @@ class TestCli:
         assert args.tasks == "null_raw_text_all,null_raw_response"
         assert args.vacuum_full is True
 
-    def test_vacuum_full_refuses_in_actions(self, monkeypatch):
+    def test_vacuum_full_runs_in_actions_but_still_needs_db_url(self, monkeypatch):
         # Actions 시간·테이블 잠금 — 사무실 PC 전용. DB에 닿기 전에 거부해야 한다
         monkeypatch.setenv("GITHUB_ACTIONS", "true")
-        assert cleanup.vacuum_full("postgresql://x") == 2
+        assert cleanup.vacuum_full("") == 1
+        assert "cluster_members" in cleanup.VACUUM_TABLES
+        assert "published_items" not in cleanup.VACUUM_TABLES  # 사이트가 읽는 표는 잠그지 않는다
 
     def test_vacuum_full_needs_db_url(self, monkeypatch):
         monkeypatch.delenv("GITHUB_ACTIONS", raising=False)

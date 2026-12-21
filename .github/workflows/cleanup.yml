@@ -10,7 +10,9 @@
 #   지우고 묘비(raw_item_tombstones)로 재수집을 막는다 (2026-11-09).
 #   Release 미러는 옛 비공개 저장소(archive)의 backup.yml이 주간으로 한다.
 # 잠금 복구는 여기가 아니라 매 분석 배치 시작 시 수행한다 (설계 §9.3).
-# VACUUM FULL은 여기서 하지 않는다 (실행 시간·테이블 잠금) — scripts/db_vacuum_full.bat
+# 일일 정리 뒤 같은 실행에서 색인 재구축 + VACUUM FULL로 공간을 돌려받는다 (2026-11-24 —
+# 손으로 누르는 scripts/db_vacuum_full.bat에 맡겼다가 엿새 만에 한도 537/500 MB를 넘었다).
+# 표 잠금 대기는 20초로 끊고 못 잡은 표는 다음 날 다시 한다.
 name: cleanup
 
 on:
@@ -36,7 +38,7 @@ jobs:
     # 배치 UPDATE 2,000행 단위라 일일 정리는 1~2분. 일회성 전량 정리도
     # 10만 행 기준 수 분이면 끝난다. 넘기면 다음 실행이 이어서 한다 (멱등).
     # 금고 내보내기는 반달 기간(약 4,000건, 12 MB — 2026-08 실측의 절반) 당 1분 안팎 — 실행당 최대 3개 기간.
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
       # 금고 파일 업로드·검증 — Storage REST (service role). 웹과 같은 변수명
@@ -60,3 +62,9 @@ jobs:
       - name: Run cleanup
         working-directory: scripts
         run: python -m kiro_batch.cleanup
+
+      # 지운 공간을 실제로 돌려받는다 — 정리가 일부 실패해도 돈다
+      - name: Reclaim space (reindex + VACUUM FULL)
+        if: ${{ !cancelled() }}
+        working-directory: scripts
+        run: python -m kiro_batch.cleanup --vacuum-full

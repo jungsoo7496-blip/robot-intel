@@ -36,10 +36,10 @@ input으로 넘긴다):
 - expire_extract_backlog  추출 대기 만료 (extract_expire_days, 0이면 3일)
 - cancel_stale_jobs       분석 대기 만료 (analysis_expire_days, 0이면 3일)
 
-VACUUM FULL은 여기서 하지 않는다 — Actions 실행 시간과 테이블 잠금 때문.
-NULL로 비운 공간은 VACUUM FULL 전에는 DB 용량 수치에 반영되지 않으므로,
-사무실 PC에서 scripts/db_vacuum_full.bat(→ `--vacuum-full`)을 배치 없는 시간에
-돌린다. 같은 실행이 카드 표(published_items)의 색인을 REINDEX CONCURRENTLY로
+지우거나 NULL로 비운 공간은 VACUUM FULL 전에는 DB 용량 수치에 반영되지 않는다.
+cleanup.yml이 일일 정리 바로 뒤에 `--vacuum-full`을 돌린다 (2026-11-24 — 손으로 누르는
+scripts/db_vacuum_full.bat에 맡겼다가 한도를 넘었다). bat은 급할 때 쓰는 수동 경로로
+남긴다. 같은 실행이 카드 표(published_items)의 색인을 REINDEX CONCURRENTLY로
 무중단 재구축한다 — 금고 정리(카드 전량 UPDATE) 뒤 두 배로 부푼 trigram 색인 회수.
 
 실행: python -m kiro_batch.cleanup [--tasks a,b] [--vacuum-full]
@@ -670,7 +670,12 @@ def _set_usage_note(conn: psycopg.Connection, usage_id: str, note: str) -> None:
 # ------------------------------------------------------------
 # VACUUM FULL — 사무실 PC 전용 (scripts/db_vacuum_full.bat)
 # ------------------------------------------------------------
-VACUUM_TABLES = ("raw_items", "analyses")
+# 행을 지우거나 NULL로 비우는 표 — 일일 정리가 매일 건드린다. 카드 표(published_items)는
+# 사이트가 항상 읽으므로 넣지 않는다 (색인만 REINDEX CONCURRENTLY)
+VACUUM_TABLES = ("raw_items", "analyses", "cluster_members", "content_clusters")
+# Actions에서 돌 때 표 잠금을 기다리는 한도 — 긴 트랜잭션 뒤에 줄 서서 수집·분석까지
+# 막는 일을 피한다. 못 잡으면 그 표는 건너뛰고 다음 날 다시 한다
+ACTIONS_LOCK_TIMEOUT = "20s"
 
 
 def _tolerant_console() -> None:
@@ -692,17 +697,14 @@ def vacuum_full(db_url: str) -> int:
     """published_items 색인 REINDEX CONCURRENTLY + VACUUM (FULL, ANALYZE)
     raw_items·analyses — 전후 DB 크기를 출력한다.
 
-    Actions에서는 돌리지 않는다: 테이블을 통째로 잠그고(수집·분석 배치가
-    기다리다 timeout) 수 분이 걸린다. 배치가 없는 시간에 사무실 PC에서 실행.
+    2026-11-24부터 Actions의 일일 정리 뒤에도 돈다 (cleanup.yml). 원래는 표 잠금 때문에
+    사무실 PC에서만 돌렸는데, 운영자가 누르지 않은 엿새 사이 지운 공간이 안 돌아와
+    Supabase 한도(500 MB)를 넘었다(537 MB). 실측 잠금 시간은 raw_items 13~19초,
+    analyses 11~16초다. Actions에서는 잠금 대기를 ACTIONS_LOCK_TIMEOUT으로 끊어
+    못 잡은 표는 건너뛴다 — 실패해도 종료 코드는 0 (다음 날 다시 한다).
     """
     _tolerant_console()
-    if os.environ.get("GITHUB_ACTIONS"):
-        print(
-            "[cleanup] VACUUM FULL은 GitHub Actions에서 실행하지 않습니다 — "
-            "사무실 PC에서 scripts\\db_vacuum_full.bat을 쓰세요.",
-            file=sys.stderr,
-        )
-        return 2
+    in_actions = bool(os.environ.get("GITHUB_ACTIONS"))
     if not db_url:
         print("[cleanup] SUPABASE_DB_URL이 없습니다 — scripts/.env를 확인하세요.", file=sys.stderr)
         return 1
@@ -746,10 +748,18 @@ def vacuum_full(db_url: str) -> int:
                     f"[vacuum]   경고: invalid 색인 {invalid} — DROP INDEX 로 지운 뒤 다시 실행",
                     file=sys.stderr,
                 )
+            if in_actions:
+                cur.execute(f"SET lock_timeout = '{ACTIONS_LOCK_TIMEOUT}'")
             for table in VACUUM_TABLES:
                 started = time.monotonic()
-                print(f"[vacuum] VACUUM (FULL, ANALYZE) {table} … (테이블 잠금, 수 분 소요)")
-                cur.execute(f"VACUUM (FULL, ANALYZE) {table}")
+                print(f"[vacuum] VACUUM (FULL, ANALYZE) {table} … (테이블 잠금)")
+                try:
+                    cur.execute(f"VACUUM (FULL, ANALYZE) {table}")
+                except psycopg.Error as e:
+                    if not in_actions:
+                        raise
+                    print(f"[vacuum]   {table} 건너뜀 — {e}".rstrip(), file=sys.stderr)
+                    continue
                 print(f"[vacuum]   {table} 완료 — {time.monotonic() - started:.0f}초")
             cur.execute("SELECT pg_database_size(current_database()) AS bytes")
             after = int(cur.fetchone()["bytes"])
