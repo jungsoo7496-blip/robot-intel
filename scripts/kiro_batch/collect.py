@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -75,17 +76,23 @@ def bulk_insert_raw_items(conn, columns: list[str], rows: list[tuple]) -> int:
     return inserted
 
 
+def tombstone_hash(value: str) -> bytes:
+    """묘비 지문 — Postgres decode(md5(text), 'hex')와 같은 16바이트 (DB 인코딩 UTF-8)."""
+    return hashlib.md5(value.encode("utf-8")).digest()
+
+
 def drop_tombstoned(conn, rows: list[tuple], canonical_idx: int) -> list[tuple]:
-    """정리 배치가 지운 기사(묘비에 canonical_url이 있는 것)를 뺀다 — 조회 1회."""
+    """정리 배치가 지운 기사(묘비에 정규화 URL 지문이 있는 것)를 뺀다 — 조회 1회."""
     if not rows:
         return rows
+    hashes = {row[canonical_idx]: tombstone_hash(row[canonical_idx]) for row in rows}
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT canonical_url FROM raw_item_tombstones WHERE canonical_url = ANY(%s)",
-            ([row[canonical_idx] for row in rows],),
+            "SELECT url_hash FROM raw_item_tombstones WHERE url_hash = ANY(%s)",
+            (list(hashes.values()),),
         )
-        dead = {r["canonical_url"] for r in cur.fetchall()}
-    return [row for row in rows if row[canonical_idx] not in dead]
+        dead = {bytes(r["url_hash"]) for r in cur.fetchall()}
+    return [row for row in rows if hashes[row[canonical_idx]] not in dead]
 
 
 def _parse_feed_datetime(entry) -> datetime | None:
@@ -147,14 +154,18 @@ def collect_rss_source(
         guids = [g for g in guids if g]
         if guids:
             with conn.cursor() as cur:
-                # 정리 배치가 지운 기사의 guid도 묘비에 있다 — 다시 디코딩하지 않는다
                 cur.execute(
-                    "SELECT aggregator_guid FROM raw_items WHERE aggregator_guid = ANY(%s) "
-                    "UNION SELECT aggregator_guid FROM raw_item_tombstones "
-                    "WHERE aggregator_guid = ANY(%s)",
-                    (guids, guids),
+                    "SELECT aggregator_guid FROM raw_items WHERE aggregator_guid = ANY(%s)",
+                    (guids,),
                 )
                 known_guids = {r["aggregator_guid"] for r in cur.fetchall()}
+                # 정리 배치가 지운 기사의 guid는 묘비에 지문으로 있다 — 다시 디코딩하지 않는다
+                by_hash = {tombstone_hash(g): g for g in guids}
+                cur.execute(
+                    "SELECT guid_hash FROM raw_item_tombstones WHERE guid_hash = ANY(%s)",
+                    (list(by_hash),),
+                )
+                known_guids |= {by_hash[bytes(r["guid_hash"])] for r in cur.fetchall()}
 
     # 디코딩 대상만 추린다 (이미 아는 guid는 건너뜀)
     todo: list[tuple] = []  # (link, guid, entry)

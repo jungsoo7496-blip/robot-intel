@@ -414,7 +414,9 @@ class _TombstoneCursor(_SqlCaptureCursor):
         self.dead = dead
 
     def fetchall(self):
-        return [{"canonical_url": u} for u in self.dead]
+        from kiro_batch.collect import tombstone_hash
+
+        return [{"url_hash": tombstone_hash(u)} for u in self.dead]
 
 
 class _TombstoneConn(_SqlCaptureConn):
@@ -457,8 +459,10 @@ class TestDeleteArticleRows:
         for sql, _ in conn.executed:
             assert sql.lstrip().startswith("WITH del AS (")
             assert "DELETE FROM raw_items ri" in sql
-            assert "INSERT INTO raw_item_tombstones (canonical_url, aggregator_guid)" in sql
-            assert "ON CONFLICT (canonical_url) DO NOTHING" in sql
+            # 2026-12-29 — 묘비는 URL 원문이 아니라 md5 지문으로 남긴다
+            assert "INSERT INTO raw_item_tombstones (url_hash, guid_hash)" in sql
+            assert "decode(md5(canonical_url), 'hex')" in sql
+            assert "ON CONFLICT (url_hash) DO NOTHING" in sql
             assert sql.rstrip().endswith("SELECT 1 FROM del")
 
     def test_common_guards(self):
@@ -499,8 +503,14 @@ class TestCollectSkipsTombstones:
         assert kept == [("s", "u2", "https://a.example/2")]
         assert len(conn.executed) == 1
         sql, params = conn.executed[0]
-        assert "FROM raw_item_tombstones WHERE canonical_url = ANY(%s)" in sql
-        assert params == (["https://a.example/1", "https://a.example/2"],)
+        from kiro_batch.collect import tombstone_hash
+
+        assert "FROM raw_item_tombstones WHERE url_hash = ANY(%s)" in sql
+        assert params == (
+            [tombstone_hash("https://a.example/1"), tombstone_hash("https://a.example/2")],
+        )
+        # Postgres md5(text)와 같은 값이어야 한다 — 16바이트
+        assert tombstone_hash("abc").hex() == "900150983cd24fb0d6963f7d28e17f72"
 
     def test_drop_tombstoned_empty_rows_skips_query(self):
         conn = _TombstoneConn(dead=set())
@@ -523,3 +533,51 @@ def drop_tombstoned_empty(conn):
     from kiro_batch.collect import drop_tombstoned
 
     return drop_tombstoned(conn, [], 0)
+
+
+class TestRecordDiet:
+    """기록 다이어트 (2026-12-29) — 사이트·검색에 안 쓰이는 부속만 줄인다."""
+
+    def test_retention_constants(self):
+        # 운영 화면 사용량 표는 최근 30일을 읽는다 — 그보다 짧으면 표가 빈다
+        assert cleanup.GEMINI_CALL_RETENTION_DAYS >= 30
+        assert cleanup.OPERATION_EVENT_RETENTION_DAYS == 30
+        assert cleanup.FEED_SUMMARY_RETENTION_DAYS == 7
+
+    def test_feed_summary_keeps_pending_and_bodyless_representatives(self):
+        conn = _SqlCaptureConn()
+        cleanup.null_old_feed_summary(conn)
+        sql, params = conn.executed[0]
+        assert sql.strip().startswith("UPDATE raw_items SET feed_summary = NULL")
+        assert "ri.extract_status <> 'PENDING'" in sql
+        assert "ri.clean_text IS NULL" in sql and "c.representative_raw_item_id = ri.id" in sql
+        assert params == (cleanup.FEED_SUMMARY_RETENTION_DAYS, cleanup.BATCH_ROWS)
+
+    def test_operation_events_deleted_by_age(self):
+        conn = _SqlCaptureConn()
+        cleanup.delete_old_operation_events(conn)
+        sql, params = conn.executed[0]
+        assert sql.strip().startswith("DELETE FROM operation_events")
+        assert params == (cleanup.OPERATION_EVENT_RETENTION_DAYS, cleanup.BATCH_ROWS)
+
+    def test_unpublished_clusters_zero_days_is_off(self):
+        conn = _SqlCaptureConn()
+        assert cleanup.delete_unpublished_clusters(conn, 0) == 0
+        assert conn.executed == []
+
+    def test_unpublished_clusters_guards(self):
+        conn = _SqlCaptureConn()
+        cleanup.delete_unpublished_clusters(conn, 30)
+        sql, params = conn.executed[0]
+        assert sql.strip().startswith("DELETE FROM content_clusters")
+        # 카드가 있는 클러스터는 절대 지우지 않는다 (카드가 FK CASCADE로 같이 사라진다)
+        assert "NOT EXISTS (SELECT 1 FROM published_items p WHERE p.cluster_id = c.id)" in sql
+        assert "k.merged_into_cluster_id = c.id" in sql
+        assert "j.status = ANY(%s)" in sql
+        assert params == (30, list(cleanup.ACTIVE_JOB_STATUSES), cleanup.BATCH_ROWS)
+
+    def test_plan_order(self):
+        conn = _SqlCaptureConn()
+        labels = [label for label, _ in cleanup.build_plan(conn, Settings(), [])]
+        for label in ("operation_events", "feed_summary", "미게시 클러스터"):
+            assert labels.index("기사 행 삭제") < labels.index(label) < labels.index("금고 내보내기·검증")

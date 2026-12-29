@@ -20,7 +20,9 @@
 - 기사 행 삭제 + 묘비(raw_item_tombstones) 기록              (article_row_retention_days,
   2026-11-09 — 금고 카드의 구성원 기사 행은 즉시, 카드 없는 클러스터·미소속 기사 행은
   N일 뒤. 제목·링크가 든 행 자체를 지운다; 금고 카드의 관련 기사 목록은 금고 파일에 있다)
-- 오래된 source_runs·gemini_calls 정리                       (기존)
+- 오래된 source_runs·gemini_calls 정리                       (gemini_calls 35일)
+- 기록 다이어트 (2026-12-29): operation_events 30일 삭제, 처리 끝난 기사의 feed_summary
+  7일 뒤 NULL, 카드 없는 클러스터 행 삭제(article_row_retention_days)
 - PASS 분석의 raw_response NULL                             (keep_raw_response=false —
   쓰기 경로가 설정을 안 지켜 하루 0.7 MiB씩 쌓이던 누수, 2026-09-17)
 - 파일 금고 (vault.py, 2026-09-17): 반달 기간(1~15일 / 16일~말일)의 마지막 날 +
@@ -63,7 +65,12 @@ from .publish import MERGE_WINDOW_DAYS
 from .usage import UsageRecorder
 
 SOURCE_RUN_RETENTION_DAYS = 90
-GEMINI_CALL_RETENTION_DAYS = 120
+# 운영 화면 사용량 표(usage-data.ts)는 최근 30일만 읽는다 — 120일에서 줄임 (2026-12-29 기록 다이어트)
+GEMINI_CALL_RETENTION_DAYS = 35
+# 운영 기록 — 화면은 최근 24시간·최근 목록만 읽는다 (2026-12-29)
+OPERATION_EVENT_RETENTION_DAYS = 30
+# RSS 요약문 — 본문 추출이 실패했을 때의 분석 대체 본문. 처리가 끝난 기사에서는 안 읽힌다
+FEED_SUMMARY_RETENTION_DAYS = 7
 # EXPIRED·EXCLUDE·FAILED 원문 행을 지우기까지의 유예 — 그 전에는 canonical_url
 # UNIQUE가 같은 URL의 재수집을 막아 주는 역할을 한다
 DEAD_ROW_RETENTION_DAYS = 90
@@ -437,10 +444,13 @@ WITH del AS (
   RETURNING ri.canonical_url, ri.aggregator_guid
 ),
 ins AS (
-  INSERT INTO raw_item_tombstones (canonical_url, aggregator_guid)
-  SELECT canonical_url, aggregator_guid FROM del
+  INSERT INTO raw_item_tombstones (url_hash, guid_hash)
+  SELECT decode(md5(canonical_url), 'hex'),
+         CASE WHEN aggregator_guid IS NULL THEN NULL
+              ELSE decode(md5(aggregator_guid), 'hex') END
+  FROM del
   WHERE canonical_url IS NOT NULL
-  ON CONFLICT (canonical_url) DO NOTHING
+  ON CONFLICT (url_hash) DO NOTHING
 )
 SELECT 1 FROM del
 """
@@ -572,6 +582,85 @@ def delete_old_gemini_calls(conn: psycopg.Connection) -> int:
     return n
 
 
+def delete_old_operation_events(conn: psycopg.Connection) -> int:
+    """운영 기록(operation_events) 30일 경과분 삭제 — 화면은 최근 것만 읽는다."""
+    return _run_batched(
+        conn,
+        """
+        DELETE FROM operation_events WHERE id IN (
+          SELECT id FROM operation_events
+          WHERE created_at < now() - make_interval(days => %s)
+          LIMIT %s
+        )
+        """,
+        (OPERATION_EVENT_RETENTION_DAYS,),
+        "operation_events",
+    )
+
+
+def null_old_feed_summary(conn: psycopg.Connection) -> int:
+    """RSS 요약문(feed_summary) NULL — 수집 7일 경과 + 추출 대기가 아닌 기사.
+
+    feed_summary는 본문 추출(collect)과, 본문이 없는 대표 기사의 분석(analyze — clean_text가
+    없으면 요약문을 본문으로 쓴다)에서만 읽힌다. 그래서 추출 대기(PENDING)와 '본문 없는
+    클러스터 대표'는 남긴다 — 재분석 때 제목만 남는 일을 막는다.
+    """
+    return _run_batched(
+        conn,
+        """
+        UPDATE raw_items SET feed_summary = NULL
+        WHERE id IN (
+          SELECT ri.id FROM raw_items ri
+          WHERE ri.feed_summary IS NOT NULL
+            AND ri.fetched_at < now() - make_interval(days => %s)
+            AND ri.extract_status <> 'PENDING'
+            AND NOT (
+              ri.clean_text IS NULL
+              AND EXISTS (
+                SELECT 1 FROM content_clusters c WHERE c.representative_raw_item_id = ri.id
+              )
+            )
+          LIMIT %s
+        )
+        """,
+        (FEED_SUMMARY_RETENTION_DAYS,),
+        "feed_summary",
+    )
+
+
+def delete_unpublished_clusters(conn: psycopg.Connection, retention_days: int) -> int:
+    """카드 없는 클러스터 행 삭제 — 생성 N일 초과 (article_row_retention_days와 같은 값).
+
+    AI가 로봇 뉴스가 아니라고 판정했거나 다른 클러스터에 병합된 클러스터는 카드가 없다.
+    그 구성원 기사 행은 delete_article_rows ②가 같은 일수 뒤에 지우므로 껍데기만 남는다
+    (2026-12-29 실측 20,152행 ≈ 6 MB). cluster_members·analysis_jobs·analyses는 FK CASCADE.
+    제외: 카드가 있는 클러스터, 살아 있는 분석 job, 다른 클러스터가 병합 대상으로 가리키는
+    클러스터(merged_into_cluster_id FK에 CASCADE가 없다 — 자식이 먼저 지워진 다음 실행에서 지운다).
+    """
+    if retention_days <= 0:
+        return 0
+    return _run_batched(
+        conn,
+        """
+        DELETE FROM content_clusters WHERE id IN (
+          SELECT c.id FROM content_clusters c
+          WHERE c.created_at < now() - make_interval(days => %s)
+            AND NOT EXISTS (SELECT 1 FROM published_items p WHERE p.cluster_id = c.id)
+            AND NOT EXISTS (
+              SELECT 1 FROM content_clusters k WHERE k.merged_into_cluster_id = c.id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM analysis_jobs j
+              WHERE j.cluster_id = c.id AND j.status = ANY(%s)
+            )
+          LIMIT %s
+        )
+        """,
+        (retention_days, list(ACTIVE_JOB_STATUSES)),
+        "미게시 클러스터",
+    )
+
+
 def build_plan(
     conn: psycopg.Connection, settings: Settings, one_off: list[str]
 ) -> list[tuple[str, Callable[[], int]]]:
@@ -629,6 +718,13 @@ def build_plan(
         ),
         ("source_runs", lambda: delete_old_source_runs(conn)),
         ("gemini_calls", lambda: delete_old_gemini_calls(conn)),
+        # 기록 다이어트 (2026-12-29) — 사이트·검색에 안 쓰이는 부속
+        ("operation_events", lambda: delete_old_operation_events(conn)),
+        ("feed_summary", lambda: null_old_feed_summary(conn)),
+        (
+            "미게시 클러스터",
+            lambda: delete_unpublished_clusters(conn, settings.article_row_retention_days),
+        ),
         # 누수 차단: keep_raw_response=false인데 쓰기 경로가 안 지킨 PASS 응답 원문
         (
             "raw_response(PASS)",
